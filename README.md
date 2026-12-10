@@ -5,7 +5,6 @@
 <p align="center">
   <strong>Discover. Borrow. Share. Simplify.</strong>
 </p>
-
 <p align="center">
   A smart campus marketplace powered by a Supervisor-Based Multi-Agent AI System, RAG, and LLM Tool Calling.
 </p>
