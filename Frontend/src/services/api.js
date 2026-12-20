@@ -27,7 +27,6 @@ export async function api(path, options = {}) {
   const headers = { ...(options.headers || {}) };
   const isFormData = options.body instanceof FormData;
 
-  // Let the browser set multipart boundary for FormData.
   if (options.body !== undefined && !isFormData) {
     headers["Content-Type"] = "application/json";
   }
@@ -57,6 +56,11 @@ export async function api(path, options = {}) {
     data = raw ? JSON.parse(raw) : null;
   } catch {
     data = raw;
+  }
+
+  if (response.status === 401 && token()) {
+    clearSession();
+    window.location.replace("/login");
   }
 
   if (!response.ok) {
