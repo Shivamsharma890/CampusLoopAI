@@ -28,15 +28,12 @@ class Settings(BaseSettings):
     embedding_dimension: int = Field(validation_alias="EMBEDDING_DIMENSION")
     policy_pdf_path: Path = Field(validation_alias="POLICY_PDF_PATH")
 
-    app_name: str = "CampusLoop AI"
-    debug: bool = False
-
     rag_chunk_size: int = 1000
     rag_chunk_overlap: int = 200
     rag_top_k: int = 4
     rag_max_distance: float = 0.65
 
-    supabase_bucket: str = "campusloop-items"
+    supabase_bucket: str = "item-images"
 
     @field_validator("database_url")
     @classmethod

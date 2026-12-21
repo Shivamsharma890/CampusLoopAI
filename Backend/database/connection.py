@@ -1,4 +1,6 @@
-from sqlalchemy import create_engine
+import importlib
+
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from config import settings
 
@@ -30,6 +32,8 @@ def get_db():
 
 
 def init_db():
-    from database import models
+    importlib.import_module("database.models")
 
+    with engine.begin() as conn:
+        conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.create_all(bind=engine)
