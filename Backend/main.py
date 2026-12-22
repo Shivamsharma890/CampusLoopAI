@@ -1,10 +1,10 @@
-import os
+import logging
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Literal
 
-from dotenv import load_dotenv
 from fastapi import (
     FastAPI,
     Depends,
@@ -15,7 +15,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, ConfigDict
-from sqlalchemy import select, or_, func, update, delete
+from sqlalchemy import select, or_, func, update
 from sqlalchemy.orm import Session
 from supabase import create_client
 
@@ -32,13 +32,26 @@ from database.models import (
 from multi_agent.Graph import run_assistant
 from multi_agent.State import CampusLoopState
 from security.auth import router as auth_router, get_current_user
+from tools import add_notification, cleanup_read_notifications
 
-load_dotenv()
+logger = logging.getLogger(__name__)
+
+
+def _ingest_policy_in_background() -> None:
+    try:
+        from multi_agent.rag import ingest_policy_document
+
+        logger.info("Policy ingestion: %s", ingest_policy_document())
+    except Exception:
+        logger.exception(
+            "Policy ingestion failed; it will be retried on the first policy question."
+        )
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    threading.Thread(target=_ingest_policy_in_background, daemon=True).start()
     yield
 
 
@@ -64,59 +77,6 @@ app.include_router(
     prefix="/api/auth",
     tags=["Authentication"],
 )
-
-
-def add_notification(
-    db: Session,
-    *,
-    user_id: int,
-    notification_type: str,
-    title: str,
-    message: str,
-    request_id: int,
-    event_key: str,
-) -> None:
-    db.add(
-        Notification(
-            user_id=user_id,
-            notification_type=notification_type,
-            title=title,
-            message=message,
-            related_request_id=request_id,
-            event_key=event_key,
-            is_read=False,
-        )
-    )
-
-
-def cleanup_read_notifications(
-    db: Session,
-    user_id: int,
-) -> None:
-    """Keep unread notifications and the 10 newest read notifications."""
-
-    db.flush()
-
-    old_read_ids = db.scalars(
-        select(Notification.id)
-        .where(
-            Notification.user_id == user_id,
-            Notification.is_read.is_(True),
-        )
-        .order_by(
-            Notification.created_at.desc(),
-            Notification.id.desc(),
-        )
-        .offset(10)
-    ).all()
-
-    if old_read_ids:
-        db.execute(
-            delete(Notification).where(
-                Notification.user_id == user_id,
-                Notification.id.in_(old_read_ids),
-            )
-        )
 
 
 class AssistantRequest(BaseModel):
@@ -240,22 +200,13 @@ async def upload_item_image(
             detail="Image size must be less than 5 MB.",
         )
 
-    supabase_url = os.getenv("SUPABASE_URL")
-    supabase_key = os.getenv("SUPABASE_SECRET_KEY")
-
-    if not supabase_url or not supabase_key:
-        raise HTTPException(
-            status_code=500,
-            detail="Supabase storage is not configured.",
-        )
-
     try:
-        supabase = create_client(supabase_url, supabase_key)
+        supabase = create_client(settings.supabase_url, settings.supabase_secret_key)
 
         extension = allowed_types[file.content_type]
         file_path = f"{current_user.id}/{uuid.uuid4()}.{extension}"
 
-        storage = supabase.storage.from_("item-images")
+        storage = supabase.storage.from_(settings.supabase_bucket)
 
         storage.upload(
             path=file_path,
@@ -273,6 +224,7 @@ async def upload_item_image(
         }
 
     except Exception:
+        logger.exception("Image upload failed")
         raise HTTPException(
             status_code=500,
             detail="Image upload failed. Please try again.",
@@ -978,130 +930,57 @@ def delete_assistant_conversation(
     }
 
 
-YES_RESPONSES = {
-    "yes",
-    "yes please",
-    "confirm",
-    "confirmed",
-    "proceed",
-    "do it",
-    "go ahead",
-    "haan",
-    "ha",
-    "han",
-    "kar do",
-    "yes do it",
-}
+def validate_selected_item(db: Session, item_id: int, current_user: User) -> Item:
+    item = db.get(Item, item_id)
+    if not item:
+        raise HTTPException(404, "Selected item not found.")
+    if not item.is_available:
+        raise HTTPException(409, "Selected item is no longer available.")
+    if item.owner_id == current_user.id:
+        raise HTTPException(400, "You cannot borrow your own item.")
+    return item
 
-NO_RESPONSES = {
-    "no",
-    "no thanks",
-    "cancel",
-    "cancel it",
-    "don't",
-    "dont",
-    "stop",
-    "nahi",
-    "nahin",
-    "mat karo",
-    "cancel karo",
-}
+
+def validate_selected_request(db: Session, request_id: int, current_user: User):
+    request = db.get(BorrowRequest, request_id)
+    if not request:
+        raise HTTPException(404, "Selected request not found.")
+    if current_user.id not in (request.borrower_id, request.owner_id):
+        raise HTTPException(403, "You cannot access this request.")
+    return request, db.get(Item, request.item_id), db.get(User, request.borrower_id)
 
 
 def save_assistant_message(
-    db: Session,
-    conversation_id: int,
-    content: str,
-    intent: str | None = None,
+    db: Session, conversation: AssistantConversation, content: str, intent: str | None
 ) -> None:
     db.add(
         AssistantMessage(
-            conversation_id=conversation_id,
+            conversation_id=conversation.id,
             role="assistant",
             content=content,
             intent=intent,
         )
     )
+    conversation.updated_at = datetime.utcnow()
 
 
-def get_conversation_history(
-    db: Session,
-    conversation_id: int,
-    limit: int = 12,
-) -> list[dict[str, str]]:
-    recent_messages = db.scalars(
+def get_conversation_history(db: Session, conversation_id: int, limit: int = 12):
+    rows = db.scalars(
         select(AssistantMessage)
         .where(AssistantMessage.conversation_id == conversation_id)
-        .order_by(
-            AssistantMessage.created_at.desc(),
-            AssistantMessage.id.desc(),
-        )
+        .order_by(AssistantMessage.created_at.desc(), AssistantMessage.id.desc())
         .limit(limit)
     ).all()
-
-    return [
-        {
-            "role": item.role,
-            "content": item.content,
-        }
-        for item in reversed(recent_messages)
-    ]
+    return [{"role": m.role, "content": m.content} for m in reversed(rows)]
 
 
-def validate_selected_item(
-    db: Session,
-    item_id: int,
-    current_user: User,
-) -> Item:
-    item = db.get(Item, item_id)
-
-    if not item:
-        raise HTTPException(
-            404,
-            "Selected item not found.",
-        )
-
-    if not item.is_available:
-        raise HTTPException(
-            409,
-            "Selected item is no longer available.",
-        )
-
-    if item.owner_id == current_user.id:
-        raise HTTPException(
-            400,
-            "You cannot borrow your own item.",
-        )
-
-    return item
-
-
-def validate_selected_request(
-    db: Session,
-    request_id: int,
-    current_user: User,
-) -> tuple[BorrowRequest, Item | None, User | None]:
-    request = db.get(BorrowRequest, request_id)
-
-    if not request:
-        raise HTTPException(
-            404,
-            "Selected request not found.",
-        )
-
-    if current_user.id not in (
-        request.borrower_id,
-        request.owner_id,
-    ):
-        raise HTTPException(
-            403,
-            "You cannot access this request.",
-        )
-
-    item = db.get(Item, request.item_id)
-    borrower = db.get(User, request.borrower_id)
-
-    return request, item, borrower
+SELECTION_KEYS = (
+    "selected_item_id",
+    "selected_item_name",
+    "selected_request_id",
+    "selected_request_item_name",
+    "selected_borrower_name",
+)
 
 
 @app.post(
@@ -1115,18 +994,11 @@ def assistant_chat(
     current_user: User = Depends(get_current_user),
 ):
     message = payload.message.strip()
-
     if not message:
-        raise HTTPException(
-            400,
-            "Message cannot be empty.",
-        )
+        raise HTTPException(400, "Message cannot be empty.")
 
     if payload.selected_item_id is not None and payload.selected_request_id is not None:
-        raise HTTPException(
-            400,
-            "Select either an item or a request, not both.",
-        )
+        raise HTTPException(400, "Select either an item or a request, not both.")
 
     if payload.conversation_id is not None:
         conversation = db.scalar(
@@ -1135,214 +1007,80 @@ def assistant_chat(
                 AssistantConversation.user_id == current_user.id,
             )
         )
-
         if not conversation:
-            raise HTTPException(
-                404,
-                "Conversation not found.",
-            )
-
+            raise HTTPException(404, "Conversation not found.")
     else:
         conversation = AssistantConversation(
-            user_id=current_user.id,
-            title=message[:60],
-            assistant_context={},
+            user_id=current_user.id, title=message[:60], assistant_context={}
         )
-
         db.add(conversation)
         db.flush()
 
     if conversation.title == "New conversation":
         conversation.title = message[:60]
 
-    assistant_context = dict(conversation.assistant_context or {})
+    history = get_conversation_history(db, conversation.id)
+
+    context = dict(conversation.assistant_context or {})
 
     if payload.selected_item_id is not None:
-        selected_item = validate_selected_item(
-            db,
-            payload.selected_item_id,
-            current_user,
-        )
-
-        assistant_context["selected_item_id"] = selected_item.id
-        assistant_context["selected_item_name"] = selected_item.name
-
-        assistant_context.pop("selected_request_id", None)
-        assistant_context.pop("selected_request_item_name", None)
-        assistant_context.pop("selected_borrower_name", None)
+        item = validate_selected_item(db, payload.selected_item_id, current_user)
+        for key in SELECTION_KEYS:
+            context.pop(key, None)
+        context["selected_item_id"] = item.id
+        context["selected_item_name"] = item.name
 
     if payload.selected_request_id is not None:
-        selected_request, selected_item, borrower = validate_selected_request(
-            db,
-            payload.selected_request_id,
-            current_user,
+        request, item, borrower = validate_selected_request(
+            db, payload.selected_request_id, current_user
         )
-
-        assistant_context["selected_request_id"] = selected_request.id
-
-        assistant_context["selected_request_item_name"] = (
-            selected_item.name if selected_item else "Unknown item"
-        )
-
-        assistant_context["selected_borrower_name"] = (
+        for key in SELECTION_KEYS:
+            context.pop(key, None)
+        context["selected_request_id"] = request.id
+        context["selected_request_item_name"] = item.name if item else "Unknown item"
+        context["selected_borrower_name"] = (
             borrower.full_name if borrower else "Student"
         )
 
-        assistant_context.pop("selected_item_id", None)
-        assistant_context.pop("selected_item_name", None)
-
     db.add(
-        AssistantMessage(
-            conversation_id=conversation.id,
-            role="user",
-            content=message,
-        )
+        AssistantMessage(conversation_id=conversation.id, role="user", content=message)
     )
-
     db.flush()
-
-    conversation_history = get_conversation_history(
-        db,
-        conversation.id,
-        limit=12,
-    )
-
-    normalized_message = message.lower().strip().rstrip("!. ")
-
-    pending_action = conversation.pending_action
-    action_confirmed = False
-
-    if pending_action:
-        if normalized_message in NO_RESPONSES:
-            conversation.pending_action = None
-
-            assistant_context.pop("selected_request_id", None)
-            assistant_context.pop("selected_request_item_name", None)
-            assistant_context.pop("selected_borrower_name", None)
-
-            conversation.assistant_context = assistant_context
-
-            reply = "Action cancelled. No changes have been made."
-
-            save_assistant_message(
-                db,
-                conversation.id,
-                reply,
-                "lending",
-            )
-
-            conversation.updated_at = datetime.utcnow()
-            db.commit()
-
-            return AssistantResponse(
-                reply=reply,
-                intent="lending",
-                results=[],
-                conversation_id=conversation.id,
-            )
-
-        if normalized_message in YES_RESPONSES:
-            action_confirmed = True
-
-        else:
-            reply = (
-                "There is a pending action awaiting your confirmation. "
-                "Please reply with 'yes' to proceed or 'no' to cancel."
-            )
-
-            save_assistant_message(
-                db,
-                conversation.id,
-                reply,
-                "lending",
-            )
-
-            conversation.updated_at = datetime.utcnow()
-            db.commit()
-
-            return AssistantResponse(
-                reply=reply,
-                intent="lending",
-                results=[],
-                conversation_id=conversation.id,
-            )
 
     state = CampusLoopState(
         user_message=message,
         user_id=current_user.id,
-        conversation_id=conversation.id,
-        conversation_history=conversation_history,
-        conversation_context=assistant_context,
-        selected_item_id=assistant_context.get("selected_item_id"),
-        selected_item_name=assistant_context.get("selected_item_name"),
-        selected_request_id=assistant_context.get("selected_request_id"),
-        selected_request_item_name=assistant_context.get("selected_request_item_name"),
-        selected_borrower_name=assistant_context.get("selected_borrower_name"),
-        pending_action=pending_action,
-        action_confirmed=action_confirmed,
+        conversation_history=history,
+        selected_item_id=context.get("selected_item_id"),
+        selected_item_name=context.get("selected_item_name"),
+        selected_request_id=context.get("selected_request_id"),
+        selected_request_item_name=context.get("selected_request_item_name"),
+        selected_borrower_name=context.get("selected_borrower_name"),
+        pending_action=conversation.pending_action,
     )
 
     try:
-        result = run_assistant(
-            state,
-            db=db,
-        )
-
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=str(e),
-        )
+        result = run_assistant(state, db=db)
+    except Exception:
+        logger.exception("Assistant run failed")
+        db.rollback()
+        raise HTTPException(500, "The assistant ran into a problem. Please try again.")
 
     conversation.pending_action = result.pending_action
 
-    updated_context = dict(result.conversation_context or assistant_context)
-
-    selection_values = {
-        "selected_item_id": result.selected_item_id,
-        "selected_item_name": result.selected_item_name,
-        "selected_request_id": result.selected_request_id,
-        "selected_request_item_name": (result.selected_request_item_name),
-        "selected_borrower_name": result.selected_borrower_name,
-    }
-
-    for key, value in selection_values.items():
+    new_context = dict(context)
+    for key in SELECTION_KEYS:
+        value = getattr(result, key)
         if value is None:
-            updated_context.pop(key, None)
+            new_context.pop(key, None)
         else:
-            updated_context[key] = value
+            new_context[key] = value
+    conversation.assistant_context = new_context
 
-    if action_confirmed:
-        action_success = (
-            isinstance(result.action_result, dict)
-            and result.action_result.get("success") is True
-        )
-
-        if action_success:
-            for key in (
-                "selected_item_id",
-                "selected_item_name",
-                "selected_request_id",
-                "selected_request_item_name",
-                "selected_borrower_name",
-            ):
-                updated_context.pop(key, None)
-
-    conversation.assistant_context = updated_context
-
-    reply = result.assistant_reply or (
-        "I couldn't process that request. Please try again."
+    reply = (
+        result.assistant_reply or "I couldn't process that request. Please try again."
     )
-
-    save_assistant_message(
-        db,
-        conversation.id,
-        reply,
-        result.intent,
-    )
-
-    conversation.updated_at = datetime.utcnow()
-
+    save_assistant_message(db, conversation, reply, result.intent)
     db.commit()
 
     return AssistantResponse(

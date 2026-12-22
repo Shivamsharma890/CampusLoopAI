@@ -9,9 +9,9 @@ from sqlalchemy import (
     Text,
     JSON,
     UniqueConstraint,
-    Index,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from config import settings
 from database.connection import Base
 
 
@@ -187,7 +187,9 @@ class PolicyChunk(Base):
 
     content: Mapped[str] = mapped_column(Text, nullable=False)
 
-    embedding: Mapped[list[float]] = mapped_column(Vector(384), nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(
+        Vector(settings.embedding_dimension), nullable=False
+    )
 
     source: Mapped[str] = mapped_column(String(255), nullable=False)
 
@@ -198,84 +200,5 @@ class PolicyChunk(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,
-        nullable=False,
-    )
-
-
-class AssistantMemory(Base):
-    """
-    Persistent, user-scoped memory for CampusLoop AI.
-
-    Memory is separate from conversation messages:
-    - Messages store what was said.
-    - Memory stores reusable facts and preferences.
-    """
-
-    __tablename__ = "assistant_memories"
-
-    __table_args__ = (
-        UniqueConstraint(
-            "user_id",
-            "memory_key",
-            name="uq_assistant_memory_user_key",
-        ),
-        Index(
-            "ix_assistant_memory_user_category",
-            "user_id",
-            "category",
-        ),
-    )
-
-    id: Mapped[int] = mapped_column(
-        Integer,
-        primary_key=True,
-        index=True,
-    )
-
-    user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-
-    memory_key: Mapped[str] = mapped_column(
-        String(160),
-        nullable=False,
-    )
-
-    memory_value: Mapped[str] = mapped_column(
-        Text,
-        nullable=False,
-    )
-
-    category: Mapped[str] = mapped_column(
-        String(50),
-        default="preference",
-        nullable=False,
-    )
-
-    source_conversation_id: Mapped[int | None] = mapped_column(
-        ForeignKey(
-            "assistant_conversations.id",
-            ondelete="SET NULL",
-        ),
-        nullable=True,
-    )
-
-    confidence: Mapped[float] = mapped_column(
-        default=1.0,
-        nullable=False,
-    )
-
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        default=utc_now,
-        nullable=False,
-    )
-
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        default=utc_now,
-        onupdate=utc_now,
         nullable=False,
     )
